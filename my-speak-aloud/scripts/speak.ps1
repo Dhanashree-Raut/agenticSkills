@@ -1,7 +1,7 @@
 # speak.ps1 - Read Claude's last reply aloud, on demand (Claude Code UserPromptSubmit hook, Windows).
 #
 # Type one of these as the WHOLE message. It is blocked: it never reaches Claude and costs no tokens.
-#   speak                  read the last reply aloud (about 500 characters at a time)
+#   speak                  read the last reply aloud, to the end
 #   speak pause            pause
 #   speak resume           continue from where it paused
 #   speak restart          read the last reply again from the beginning (also: speak again)
@@ -19,7 +19,7 @@
 param(
     [switch]$Speaker, [int]$Start = 0, [int]$End = -1,
     [switch]$Stop, [switch]$DryRun,
-    [int]$MaxChars = 500, [int]$DefaultBack = 100
+    [int]$DefaultBack = 100
 )
 
 $ErrorActionPreference = 'SilentlyContinue'
@@ -131,11 +131,7 @@ function Start-Speaker([string]$full, [int]$from, [string]$message) {
     if ($from -lt 0) { $from = 0 }
     if ($from -gt $full.Length) { $from = $full.Length }
     while ($from -gt 0 -and $full[$from - 1] -ne ' ') { $from-- }          # snap to start of word
-    $to = [Math]::Min($full.Length, $from + $MaxChars)
-    if ($to -lt $full.Length) {                                              # end on a word boundary
-        $sp = $full.LastIndexOf(' ', $to)
-        if ($sp -gt $from + $MaxChars * 0.6) { $to = $sp }
-    }
+    $to = $full.Length                                                       # read to the end of the reply
     if ($from -ge $to) { Block 'Nothing left to read.' }
     if ($DryRun) { Write-Output "READ [$from..$to] $($full.Substring($from, $to - $from))"; exit 0 }
 

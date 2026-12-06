@@ -17,7 +17,7 @@ never reaches Claude and costs no tokens) and controls a hidden background speak
 
 | Command | What it does |
 |---|---|
-| `speak` | Read the last reply aloud (about 500 characters at a time) |
+| `speak` | Read the last reply aloud, to the end |
 | `speak pause` | Pause |
 | `speak resume` | Continue from where it paused |
 | `speak restart` / `speak again` | Read the last reply again from the beginning |
