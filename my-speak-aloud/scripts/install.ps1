@@ -89,6 +89,9 @@ if ($Check) {
 if ($Uninstall) {
     $speak = Join-Path $claude 'speak.ps1'
     if (Test-Path $speak) { & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $speak -Stop }
+    foreach ($f in 'txt', 'pos', 'src', 'file', 'ctl', 'pid') {
+        Remove-Item -LiteralPath (Join-Path $env:TEMP "claude-speak.$f") -Force -ErrorAction SilentlyContinue
+    }
     $c1 = Remove-HookCommand $cfg 'UserPromptSubmit' $hookCmd
     $c2 = Remove-HookCommand $cfg 'Stop' $oldCmd
     if ($c1 -or $c2) { Save-Settings $cfg; Say 'Removed the speak hook from settings.json.' } else { Say 'No speak hook found in settings.json.' }
