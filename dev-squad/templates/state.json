@@ -1,0 +1,46 @@
+{
+  "feature": "<feature-name>",
+  "mode": "full",
+  "project_root": "<abs path>",
+  "run_app": "<command to start the app>",
+  "run_tests": "<command to run tests>",
+  "current_stage": "0-setup",
+  "stages": {
+    "1-requirements": "pending",
+    "2-context": "pending",
+    "3-tasks-rtc": "pending",
+    "4-plan": "pending",
+    "5-plan-review": "pending",
+    "6-phases": "pending",
+    "7-code-review": "pending",
+    "8-final-report": "pending"
+  },
+  "gates": {
+    "requirements_confirmed": false,
+    "plan_approved": false,
+    "merge_approved": false
+  },
+  "counters": {
+    "plan_review_rounds": 0,
+    "code_review_loops": 0,
+    "fix_loops_by_phase": {}
+  },
+  "phases": [
+    { "id": 1, "name": "Basic", "status": "pending" }
+  ],
+  "tasks": [
+    {
+      "id": "T-1.1",
+      "phase": 1,
+      "coder": "lite",
+      "model": "haiku",
+      "files": [],
+      "status": "pending",
+      "lite_failures": 0,
+      "reassigned_to_full": false
+    }
+  ],
+  "last_test_run": null,
+  "open_issues": [],
+  "updated_at": "<ISO time>"
+}
