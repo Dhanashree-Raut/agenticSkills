@@ -11,8 +11,18 @@
 #   speak from N <text>    read from the Nth place <text> appears
 #   speak stop             stop
 #
+# The same commands with "file" read a markdown file instead of the last reply:
+#   speak file <name|path> read that file from the beginning (a name without extension gets .md;
+#                          it is looked for in the session folder, then its subfolders)
+#   speak file             read the last named file again from the beginning (also: restart / again)
+#   speak file back [N]    go back N characters in the file
+#   speak file from [N] <text>  read the file from the Nth place <text> appears
+#   speak file pause|resume|stop   same as without "file" (there is only one voice)
+# Without "file", a command always uses the most recent reply. Every command that starts reading
+# stops whatever is already being spoken first. If a command fails, the current speech keeps going.
+#
 # Script modes:
-#   (default)   hook mode: reads the hook JSON (prompt, transcript_path) on stdin
+#   (default)   hook mode: reads the hook JSON (prompt, transcript_path, cwd) on stdin
 #   -Speaker    internal: the hidden background process that does the speaking
 #   -Stop       stop any speech
 #   -DryRun     hook mode, but print what would be read instead of speaking
@@ -27,6 +37,9 @@ $PidFile  = Join-Path $env:TEMP 'claude-speak.pid'   # background speaker proces
 $CtlFile  = Join-Path $env:TEMP 'claude-speak.ctl'   # "pause" / "resume" request for the speaker
 $TextFile = Join-Path $env:TEMP 'claude-speak.txt'   # full cleaned text of the reply being read
 $PosFile  = Join-Path $env:TEMP 'claude-speak.pos'   # character position reached in $TextFile
+$SrcFile  = Join-Path $env:TEMP 'claude-speak.src'   # what $TextFile holds: "reply" or a file's full path
+$LastFile = Join-Path $env:TEMP 'claude-speak.file'  # full path of the last file named with "speak file"
+$MaxFileBytes = 512KB
 $Utf8     = New-Object Text.UTF8Encoding $false
 
 function Get-Speaker {
@@ -111,8 +124,12 @@ function Get-LastReply([string]$transcript) {
         if ($parts.Count -gt 0) { $text = $parts -join "`n" }
     }
     if (-not $text) { return $null }
+    return (Clean-Markdown $text)
+}
 
-    $t = $text
+function Clean-Markdown([string]$t) {
+    # Markdown -> plain text to read aloud. Used for both replies and files. Returns $null if nothing is left.
+    if (-not $t) { return $null }
     $t = [regex]::Replace($t, '(?s)```.*?```', ' ')               # fenced code blocks
     $t = [regex]::Replace($t, '(?s)```.*$', ' ')                  # unterminated fence
     $t = [regex]::Replace($t, '!?\[([^\]]*)\]\([^)]*\)', '$1')    # [text](url) -> text
@@ -127,16 +144,86 @@ function Get-LastReply([string]$transcript) {
     return $t
 }
 
-function Start-Speaker([string]$full, [int]$from, [string]$message) {
+function Get-FileText([string]$path) {
+    # Cleaned text of a markdown file, or $null. Also drops YAML front matter and HTML comments.
+    $raw = [IO.File]::ReadAllText($path, $Utf8)
+    if (-not $raw) { return $null }
+    $raw = [regex]::Replace($raw, '^﻿?\s*---\r?\n.*?\r?\n---[ \t]*(\r?\n|$)', '', 'Singleline')  # front matter
+    $raw = [regex]::Replace($raw, '(?s)<!--.*?-->', ' ')                                              # HTML comments
+    return (Clean-Markdown $raw)
+}
+
+function Resolve-SpeakFile([string]$arg, [string]$base) {
+    # Turns what D typed after "speak file" into one full path.
+    # Returns @{ Path = ... } or @{ Error = ... }.
+    $name = $arg.Trim().Trim('"', "'").Trim()
+    if (-not $name) { return @{ Error = 'Give a file name: speak file <name or path>' } }
+    if (-not $base -or -not (Test-Path -LiteralPath $base -PathType Container)) { $base = (Get-Location).Path }
+
+    $names = @($name)
+    if (-not [IO.Path]::GetExtension($name)) { $names = @("$name.md", $name) }
+
+    # 1. A full path, or a path relative to the session folder.
+    foreach ($n in $names) {
+        $p = if ([IO.Path]::IsPathRooted($n)) { $n } else { Join-Path $base $n }
+        if (Test-Path -LiteralPath $p -PathType Leaf) { return @{ Path = (Resolve-Path -LiteralPath $p).ProviderPath } }
+    }
+
+    # 2. A bare name: search the subfolders (skips hidden folders and node_modules; 8 levels deep at most).
+    if ($name -match '[\\/]') { return @{ Error = "File not found: $name" } }
+    $hits = New-Object 'Collections.Generic.List[string]'
+    $queue = New-Object 'Collections.Generic.Queue[object]'
+    $queue.Enqueue(@($base, 0))
+    while ($queue.Count -gt 0 -and $hits.Count -lt 20) {
+        $item = $queue.Dequeue(); $dir = $item[0]; $depth = $item[1]
+        foreach ($n in $names) {
+            $p = Join-Path $dir $n
+            if ($depth -gt 0 -and (Test-Path -LiteralPath $p -PathType Leaf)) { $hits.Add($p); break }
+        }
+        if ($depth -ge 8) { continue }
+        foreach ($d in @(Get-ChildItem -LiteralPath $dir -Directory -Force -ErrorAction SilentlyContinue)) {
+            if ($d.Name.StartsWith('.') -or $d.Name -eq 'node_modules') { continue }
+            $queue.Enqueue(@($d.FullName, ($depth + 1)))
+        }
+    }
+    if ($hits.Count -eq 1) { return @{ Path = $hits[0] } }
+    if ($hits.Count -gt 1) {
+        $list = ($hits | Select-Object -First 5 | ForEach-Object { $_.Substring($base.Length).TrimStart('\', '/') }) -join ', '
+        return @{ Error = "Several files are called $name ($list). Type the path, for example: speak file $($hits[0].Substring($base.Length).TrimStart('\', '/'))" }
+    }
+    return @{ Error = "File not found: $name (looked in $base and its subfolders)" }
+}
+
+function Load-File([string]$path) {
+    # Cleaned text of $path, or Block with the reason. Remembers $path as the last named file.
+    $info = Get-Item -LiteralPath $path
+    if ($info.Length -gt $MaxFileBytes) { Block "$($info.Name) is too big to read aloud ($([int]($info.Length / 1KB)) KB; limit $([int]($MaxFileBytes / 1KB)) KB)." }
+    $text = Get-FileText $path
+    if (-not $text) { Block "$($info.Name) has nothing to read (it is empty or only code)." }
+    [IO.File]::WriteAllText($LastFile, $path, $Utf8)
+    return $text
+}
+
+function Get-LoadedSource {
+    # What the saved text ($TextFile) came from: "reply", a file's full path, or $null.
+    if (-not (Test-Path $SrcFile) -or -not (Test-Path $TextFile) -or -not (Test-Path $PosFile)) { return $null }
+    return ([IO.File]::ReadAllText($SrcFile, $Utf8)).Trim()
+}
+
+function Start-Speaker([string]$full, [int]$from, [string]$message, [string]$src = 'reply') {
+    # Stops any speech that is playing, then reads $full from $from to the end in a hidden process.
+    # $src ("reply" or a file's full path) is saved so "back" knows what is loaded.
     if ($from -lt 0) { $from = 0 }
     if ($from -gt $full.Length) { $from = $full.Length }
     while ($from -gt 0 -and $full[$from - 1] -ne ' ') { $from-- }          # snap to start of word
-    $to = $full.Length                                                       # read to the end of the reply
+    $to = $full.Length                                                       # read to the end of the text
     if ($from -ge $to) { Block 'Nothing left to read.' }
     if ($DryRun) { Write-Output "READ [$from..$to] $($full.Substring($from, $to - $from))"; exit 0 }
 
+    Stop-PreviousSpeech
     [IO.File]::WriteAllText($TextFile, $full, $Utf8)
     [IO.File]::WriteAllText($PosFile, "$from")
+    [IO.File]::WriteAllText($SrcFile, $src, $Utf8)
     $proc = Start-Process -FilePath 'powershell.exe' -WindowStyle Hidden -PassThru -ArgumentList @(
         '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$PSCommandPath`"",
         '-Speaker', '-Start', "$from", '-End', "$to"
@@ -170,100 +257,141 @@ function Find-All([string]$hay, [string]$needle) {
     return $hits
 }
 
-# =============================== Hook mode ===============================
-$raw = [Console]::In.ReadToEnd()
-if (-not $raw) { exit 0 }
-$hook = $raw | ConvertFrom-Json
-$p = [regex]::Replace(("" + $hook.prompt), '\s+', ' ').Trim()
-$lp = $p.ToLower()
-
-if ($lp -notmatch '^speak( |$)') { exit 0 }   # not ours: let the prompt through untouched
-
-if ($lp -eq 'speak stop') { Stop-PreviousSpeech; Block 'Stopped speaking.' }
-
-if ($lp -eq 'speak pause' -or $lp -eq 'speak resume') {
-    if (-not (Get-Speaker)) { Block 'Nothing is playing. Type "speak" to read the last reply.' }
-    $verb = $lp.Split(' ')[1]
-    Set-Content -Path $CtlFile -Value $verb -Encoding ASCII
-    if ($verb -eq 'pause') { Block 'Paused. Type "speak resume" to continue.' } else { Block 'Resumed.' }
-}
-
-if ($lp -eq 'speak' -or $lp -eq 'speak restart' -or $lp -eq 'speak again') {
-    Stop-PreviousSpeech
-    $full = Get-LastReply $hook.transcript_path
-    if (-not $full) { Block 'Nothing to read: no reply with text yet.' }
-    Start-Speaker $full 0 'Reading last reply aloud. Type "speak stop" to stop.'
-}
-
-if ($lp -match '^speak back(?: (-?\d{1,9}))?$') {
-    $n = if ($Matches[1]) { [int]$Matches[1] } else { $DefaultBack }
-    if (-not (Test-Path $TextFile) -or -not (Test-Path $PosFile)) { Block 'Nothing has been read yet. Type "speak" first.' }
-    Stop-PreviousSpeech
-    $full = [IO.File]::ReadAllText($TextFile, $Utf8)
-    $pos = 0; [void][int]::TryParse((Get-Content $PosFile -Raw).Trim(), [ref]$pos)
-    if ($pos -gt $full.Length) { $pos = $full.Length }
-    if ($n -lt 0 -or $n -ge $pos) { Start-Speaker $full 0 'Went back to the beginning.' }
-    Start-Speaker $full ($pos - $n) "Went back $n characters."
-}
-
-if ($p -match '^(?i)speak from (.+)$') {
-    $query = $Matches[1].Trim()
-    Stop-PreviousSpeech
-    $full = Get-LastReply $hook.transcript_path
-    if (-not $full) { Block 'Nothing to read: no reply with text yet.' }
+function Find-Position([string]$full, [string]$query) {
+    # Where "speak from [N] <text>" should start reading in $full.
+    # Returns @{ Pos = <index in $full>; Note = <text for the message> } or @{ Error = <message> }.
     $norm = Get-Normalized $full
 
-    # "speak from 2 <text>" = 2nd occurrence. If <text> itself starts with a number, the whole query is tried too.
+    # "from 2 <text>" = 2nd occurrence. If <text> itself starts with a number, the whole query is tried too.
     $tries = @()
     if ($query -match '^(\d{1,4}) (.+)$') { $tries += ,@([int]$Matches[1], $Matches[2]) }
     $tries += ,@(1, $query)
 
-    $found = $null; $note = ''; $countMsg = ''
+    $countMsg = ''
 
     # Pass 1: exact match (ignoring case, punctuation and spacing).
     foreach ($t in $tries) {
         $nth = [Math]::Max(1, $t[0])
         $needle = (Get-Normalized $t[1]).Text.Trim()
         $hits = @(Find-All $norm.Text $needle)
-        if ($hits.Count -ge $nth) { $found = $norm.Map[$hits[$nth - 1]]; break }
-        if ($hits.Count -gt 0 -and -not $countMsg) { $countMsg = "That text appears only $($hits.Count) time(s) in the last reply." }
+        if ($hits.Count -ge $nth) { return @{ Pos = $norm.Map[$hits[$nth - 1]]; Note = '' } }
+        if ($hits.Count -gt 0 -and -not $countMsg) { $countMsg = "That text appears only $($hits.Count) time(s)." }
     }
+    if ($countMsg) { return @{ Error = $countMsg } }
 
     # Pass 2: near match, word by word (for typos and dictation): "1" = "one", and a word matches
     # when one is the start of the other (product / production). Needs 60% of the words to match.
-    if ($null -eq $found -and -not $countMsg) {
-        $numWords = @{ zero='0'; one='1'; two='2'; three='3'; four='4'; five='5'; six='6'; seven='7'; eight='8'; nine='9'; ten='10' }
-        function Get-Canon([string]$w) { if ($numWords.ContainsKey($w)) { $numWords[$w] } else { $w } }
-        # Words of the reply, with where each starts in the normalized text.
-        $tw = @(); $ts = @(); $pos = 0
-        foreach ($w in $norm.Text.Split(' ')) { if ($w) { $tw += (Get-Canon $w); $ts += $pos }; $pos += $w.Length + 1 }
-        foreach ($t in $tries) {
-            $nth = [Math]::Max(1, $t[0])
-            $qw = @((Get-Normalized $t[1]).Text.Trim().Split(' ') | Where-Object { $_ } | ForEach-Object { Get-Canon $_ })
-            if ($qw.Count -lt 2) { continue }
-            $need = [Math]::Max(2, [Math]::Ceiling(0.6 * $qw.Count))
-            $cands = @(); $last = -999
-            for ($s = 0; $s -le $tw.Count - 1; $s++) {
-                $score = 0
-                for ($j = 0; $j -lt $qw.Count -and ($s + $j) -lt $tw.Count; $j++) {
-                    $a = $qw[$j]; $b = $tw[$s + $j]
-                    if ($a -eq $b -or ([Math]::Min($a.Length, $b.Length) -ge 4 -and ($a.StartsWith($b) -or $b.StartsWith($a)))) { $score++ }
-                }
-                if ($score -ge $need -and $s -ge $last + $qw.Count) { $cands += ,@($s, $score); $last = $s }
+    $numWords = @{ zero='0'; one='1'; two='2'; three='3'; four='4'; five='5'; six='6'; seven='7'; eight='8'; nine='9'; ten='10' }
+    function Get-Canon([string]$w) { if ($numWords.ContainsKey($w)) { $numWords[$w] } else { $w } }
+    # Words of the text, with where each starts in the normalized text.
+    $tw = @(); $ts = @(); $pos = 0
+    foreach ($w in $norm.Text.Split(' ')) { if ($w) { $tw += (Get-Canon $w); $ts += $pos }; $pos += $w.Length + 1 }
+    foreach ($t in $tries) {
+        $nth = [Math]::Max(1, $t[0])
+        $qw = @((Get-Normalized $t[1]).Text.Trim().Split(' ') | Where-Object { $_ } | ForEach-Object { Get-Canon $_ })
+        if ($qw.Count -lt 2) { continue }
+        $need = [Math]::Max(2, [Math]::Ceiling(0.6 * $qw.Count))
+        $cands = @(); $last = -999
+        for ($s = 0; $s -le $tw.Count - 1; $s++) {
+            $score = 0
+            for ($j = 0; $j -lt $qw.Count -and ($s + $j) -lt $tw.Count; $j++) {
+                $a = $qw[$j]; $b = $tw[$s + $j]
+                if ($a -eq $b -or ([Math]::Min($a.Length, $b.Length) -ge 4 -and ($a.StartsWith($b) -or $b.StartsWith($a)))) { $score++ }
             }
-            if ($cands.Count -ge $nth) {
-                $c = $cands[$nth - 1]
-                $found = $norm.Map[$ts[$c[0]]]
-                $note = " (closest match: $($c[1]) of $($qw.Count) words)"
-                break
-            }
+            if ($score -ge $need -and $s -ge $last + $qw.Count) { $cands += ,@($s, $score); $last = $s }
+        }
+        if ($cands.Count -ge $nth) {
+            $c = $cands[$nth - 1]
+            return @{ Pos = $norm.Map[$ts[$c[0]]]; Note = " (closest match: $($c[1]) of $($qw.Count) words)" }
         }
     }
-    if ($null -eq $found) {
-        if ($countMsg) { Block $countMsg }
-        Block "Could not find that text in the last reply. Code blocks and links are not read, so they cannot be found."
+    return @{ Error = 'Could not find that text. Code blocks and links are not read, so they cannot be found.' }
+}
+
+# =============================== Hook mode ===============================
+$raw = [Console]::In.ReadToEnd()
+if (-not $raw) { exit 0 }
+$hook = $raw | ConvertFrom-Json
+$p = [regex]::Replace(("" + $hook.prompt), '\s+', ' ').Trim()
+
+if ($p -notmatch '^(?i)speak( |$)') { exit 0 }   # not ours: let the prompt through untouched
+
+# "speak file ..." works on a file; plain "speak ..." always works on the most recent reply.
+$rest = $p.Substring(5).Trim()
+$useFile = $false
+if ($rest -match '^(?i)file( |$)') { $useFile = $true; $rest = $rest.Substring(4).Trim() }
+$cmd = $rest.ToLower()
+
+function Get-LastFilePath {
+    # Full path of the last file named with "speak file <name>", or Block.
+    $last = if (Test-Path $LastFile) { ([IO.File]::ReadAllText($LastFile, $Utf8)).Trim() } else { '' }
+    if (-not $last) { Block 'No file named yet. Type: speak file <name or path>' }
+    if (-not (Test-Path -LiteralPath $last -PathType Leaf)) { Block "The last file is no longer there: $last" }
+    return $last
+}
+
+function Get-Source([string]$fileArg) {
+    # The text a command works on: the named file, the last named file, or the most recent reply.
+    # Returns @{ Text; Src ("reply" or a full path); Name (for messages) }. Blocks if there is nothing.
+    if ($useFile) {
+        if ($fileArg) {
+            $r = Resolve-SpeakFile $fileArg $hook.cwd
+            if ($r.Error) { Block $r.Error }
+            $path = $r.Path
+        } else { $path = Get-LastFilePath }
+        return @{ Text = (Load-File $path); Src = $path; Name = [IO.Path]::GetFileName($path) }
     }
-    Start-Speaker $full $found "Reading from there$note."
+    $text = Get-LastReply $hook.transcript_path
+    if (-not $text) { Block 'Nothing to read: no reply with text yet.' }
+    return @{ Text = $text; Src = 'reply'; Name = 'the last reply' }
+}
+
+# --- Control whatever is playing (same with or without "file": there is only one voice) ---
+if ($cmd -eq 'stop') { Stop-PreviousSpeech; Block 'Stopped speaking.' }
+
+if ($cmd -eq 'pause' -or $cmd -eq 'resume') {
+    if (-not (Get-Speaker)) { Block 'Nothing is playing. Type "speak" (last reply) or "speak file <name>".' }
+    Set-Content -Path $CtlFile -Value $cmd -Encoding ASCII
+    if ($cmd -eq 'pause') { Block 'Paused. Type "speak resume" to continue.' } else { Block 'Resumed.' }
+}
+
+# --- Read from the beginning ---
+if ($cmd -eq '' -or $cmd -eq 'restart' -or $cmd -eq 'again') {
+    $s = Get-Source ''
+    Start-Speaker $s.Text 0 "Reading $($s.Name) aloud. Type `"speak stop`" to stop." $s.Src
+}
+
+# --- Go back N characters ---
+if ($cmd -match '^back(?: (-?\d{1,9}))?$') {
+    $n = if ($Matches[1]) { [int]$Matches[1] } else { $DefaultBack }
+    $want = if ($useFile) { Get-LastFilePath } else { 'reply' }
+    $loaded = Get-LoadedSource
+    if ($loaded -and $loaded -ieq $want) {
+        # The text that was being read is still saved: go back from where it got to.
+        $full = [IO.File]::ReadAllText($TextFile, $Utf8)
+        $pos = 0; [void][int]::TryParse((Get-Content $PosFile -Raw).Trim(), [ref]$pos)
+        if ($pos -gt $full.Length) { $pos = $full.Length }
+        if ($n -lt 0 -or $n -ge $pos) { Start-Speaker $full 0 'Went back to the beginning.' $loaded }
+        Start-Speaker $full ($pos - $n) "Went back $n characters." $loaded
+    }
+    # Something else was being read, so there is no place to go back from: start at the beginning.
+    $s = Get-Source ''
+    Start-Speaker $s.Text 0 "Reading $($s.Name) from the beginning (it was not being read, so there was no place to go back to)." $s.Src
+}
+
+# --- Read from the Nth place some text appears ---
+if ($rest -match '^(?i)from (.+)$') {
+    $query = $Matches[1].Trim()
+    $s = Get-Source ''
+    $r = Find-Position $s.Text $query
+    if ($r.Error) { Block "$($r.Error) (searched $($s.Name))" }
+    Start-Speaker $s.Text $r.Pos "Reading $($s.Name) from there$($r.Note)." $s.Src
+}
+
+# --- "speak file <name or path>": read that file from the beginning ---
+if ($useFile) {
+    $s = Get-Source $rest
+    Start-Speaker $s.Text 0 "Reading $($s.Name) aloud. Type `"speak stop`" to stop." $s.Src
 }
 
 # "speak <something else>": not a command, let it through to Claude.
