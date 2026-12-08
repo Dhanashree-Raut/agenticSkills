@@ -7,6 +7,7 @@ A collection of my Claude Code skills. Each skill lives in its own folder with a
 | Skill | Platform | What it does |
 |---|---|---|
 | [my-speak-aloud](my-speak-aloud/) | Windows | Type `speak` in Claude Code to hear the last reply read aloud. Supports pause, resume, restart, stop, `speak back N` and `speak from <text>`. `speak file <name>` reads a markdown file aloud, with the same commands after `speak file`. The commands never reach Claude, so they use no tokens. |
+| [dev-squad](dev-squad/) | Any | Type `/dev-squad <feature>` to take a feature from requirements to reviewed, tested code. A squad of agents, each in a fresh context, handles requirements, codebase context, an architecture-first plan, an Opus plan review, tests written before code, Haiku and Sonnet coders, hands-on Playwright/curl testing with evidence, bug fixing, and an Opus code and security review. Everything is tracked in `.dev-squad/<feature>/`. Use `/dev-squad lite` for small changes. |
 
 ## Installing a skill
 
